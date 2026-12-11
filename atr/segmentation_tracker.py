@@ -3,13 +3,17 @@
 Segmentation & tracking demo (OpenCV + USB webcam)
 ==================================================
 
-Shows three classic segmentation approaches on a live camera feed and lets you
+Shows four classic segmentation approaches on a live camera feed and lets you
 click any segment to track it from frame to frame.
 
   1  Contour segmentation  Canny edges -> morphological closing -> external contours
   2  K-Means clustering    pixels clustered in Lab colour (+ optional x/y) space;
                            each connected blob of a cluster becomes a segment
   3  Watershed             Otsu threshold -> distance transform -> markers -> cv2.watershed
+  4  Multi-Otsu            histogram split into N classes by maximising between-class
+                           variance; on lightness only, or per channel (BGR / Lab) with
+                           the per-channel classes combined; each connected blob of a
+                           class becomes a segment
 
 Tracking ("tracking by segmentation")
 -------------------------------------
@@ -23,27 +27,42 @@ These features don't depend on the method, so you can switch methods while
 tracking and the tracker will try to re-acquire the same object. If no segment
 matches, the tracker coasts on its velocity and widens its search window.
 
+Gimbal (pan/tilt)
+-----------------
+Press g to switch the pan/tilt gimbal (../panTilt/panTilt.py) on or off. While
+it is on and a target is being tracked, the gimbal turns the camera to keep the
+target in the centre of the frame. The pixel offset of the target from the
+centre is turned into an angle with the camera's field of view (--hfov), and
+the gimbal moves towards it at a speed proportional to that angle (--gimbal-gain).
+When the target is lost, the gimbal holds still. If the servo hardware can't be
+found, the gimbal runs in simulation: the angles are shown on screen only.
+If the camera turns the wrong way, use --invert-pan / --invert-tilt.
+
 Keys
 ----
-  1 / 2 / 3      choose method              m or TAB      cycle methods
+  1 / 2 / 3 / 4  choose method              m or TAB      cycle methods
   left click     track the segment          right click / c   stop tracking
+  g              gimbal on / off            r             re-centre gimbal
   d              toggle debug panel         o             toggle filled overlay
   f              mirror image               space         pause / resume
   s              save screenshot            h             toggle help
   q / ESC        quit
 
-Parameters (Canny thresholds, K, minimum area, watershed settings) are live
-sliders in the "Controls" window.
+Parameters (Canny thresholds, K, minimum area, watershed and Multi-Otsu
+settings) are live sliders in the "Controls" window.
 
 Install:  pip install opencv-python numpy
 Run:      python segmentation_tracker.py                 # first webcam
           python segmentation_tracker.py --source 1      # second webcam
           python segmentation_tracker.py --backend dshow # faster open on Windows
           python segmentation_tracker.py --source clip.mp4
+          python segmentation_tracker.py --gimbal         # start with the gimbal on
 """
 
 import argparse
 import collections
+import os
+import sys
 import time
 from dataclasses import dataclass
 
@@ -60,6 +79,7 @@ METHOD_NAMES = [
     "Contours (Canny edges)",
     "K-Means clustering",
     "Watershed",
+    "Multi-Otsu histogram",
 ]
 
 
@@ -110,6 +130,30 @@ def region_from_mask(mask, lab, label=-1, contour=None):
                   cv2.boundingRect(contour), color, label)
 
 
+def regions_from_labels(labels, n_labels, lab, min_area):
+    """Split a per-pixel class map into segments: each connected blob of a class
+    that is at least min_area pixels becomes a Region (largest first)."""
+    counts = np.bincount(labels.ravel(), minlength=n_labels)
+    cand = []
+    for k in range(n_labels):
+        if counts[k] < min_area:      # the whole class is too small: skip the CC pass
+            continue
+        n, cc, stats, _ = cv2.connectedComponentsWithStats(
+            (labels == k).astype(np.uint8), connectivity=4)
+        for j in range(1, n):
+            area = stats[j, cv2.CC_STAT_AREA]
+            if area >= min_area:
+                cand.append((area, k, cc, j))
+    cand.sort(key=lambda t: t[0], reverse=True)
+
+    regions = []
+    for _, k, cc, j in cand[:MAX_REGIONS]:
+        r = region_from_mask((cc == j).astype(np.uint8) * 255, lab, label=k)
+        if r is not None:
+            regions.append(r)
+    return regions
+
+
 # --------------------------------------------------------------------------- #
 # Parameters / sliders
 # --------------------------------------------------------------------------- #
@@ -122,6 +166,8 @@ class Params:
     min_area: int = 150     # pixels at processing resolution
     ws_fg: int = 40         # watershed: sure-foreground threshold, % of max distance
     ws_polarity: int = 0    # watershed: 0 auto, 1 bright objects, 2 dark objects
+    mo_classes: int = 3     # Multi-Otsu: classes per channel
+    mo_space: int = 0       # Multi-Otsu: 0 lightness only, 1 per-channel BGR, 2 per-channel Lab
 
 
 TRACKBARS = [  # label, attribute, max value
@@ -132,12 +178,14 @@ TRACKBARS = [  # label, attribute, max value
     ("Min area", "min_area", 3000),
     ("WS fg %", "ws_fg", 90),
     ("WS 0auto 1lt 2dk", "ws_polarity", 2),
+    ("MO classes", "mo_classes", 5),
+    ("MO 0L 1BGR 2Lab", "mo_space", 2),
 ]
 
 
 def create_controls(p):
     cv2.namedWindow(WIN_CTRL, cv2.WINDOW_NORMAL)
-    cv2.resizeWindow(WIN_CTRL, 460, 300)
+    cv2.resizeWindow(WIN_CTRL, 460, 380)
     for name, attr, mx in TRACKBARS:
         cv2.createTrackbar(name, WIN_CTRL, getattr(p, attr), mx, lambda v: None)
 
@@ -153,6 +201,7 @@ def read_controls(p):
     p.k = max(2, p.k)
     p.ws_fg = max(1, p.ws_fg)
     p.min_area = max(10, p.min_area)
+    p.mo_classes = max(2, p.mo_classes)
 
 
 # --------------------------------------------------------------------------- #
@@ -239,21 +288,7 @@ class KMeansSegmenter:
 
         # A cluster can be scattered across the image; each connected blob of a
         # cluster becomes its own clickable segment.
-        cand = []
-        for k in range(p.k):
-            n, cc, stats, _ = cv2.connectedComponentsWithStats(
-                (labels == k).astype(np.uint8), connectivity=4)
-            for j in range(1, n):
-                area = stats[j, cv2.CC_STAT_AREA]
-                if area >= p.min_area:
-                    cand.append((area, k, cc, j))
-        cand.sort(key=lambda t: t[0], reverse=True)
-
-        regions = []
-        for _, k, cc, j in cand[:MAX_REGIONS]:
-            r = region_from_mask((cc == j).astype(np.uint8) * 255, lab, label=k)
-            if r is not None:
-                regions.append(r)
+        regions = regions_from_labels(labels, p.k, lab, p.min_area)
 
         lab_c = np.clip(centers[:, :3], 0, 255).astype(np.uint8).reshape(-1, 1, 3)
         bgr_c = cv2.cvtColor(lab_c, cv2.COLOR_LAB2BGR).reshape(-1, 3)
@@ -310,6 +345,126 @@ class WatershedSegmenter:
         debug[sure_fg > 0] = (debug[sure_fg > 0] * 0.5 + 127).astype(np.uint8)
         debug[markers == -1] = (255, 255, 255)
         return regions, debug
+
+
+# --------------------------------------------------------------------------- #
+# Method 4: Multi-Otsu histogram thresholding
+# --------------------------------------------------------------------------- #
+def multi_otsu(hist, classes):
+    """Thresholds that split a histogram into `classes` classes with maximum
+    between-class variance (Otsu's criterion generalised to N classes).
+
+    Exhaustive search is O(L^(classes-1)); this uses dynamic programming instead,
+    O(classes * L^2). Between-class variance = sum_k S_k^2 / W_k - const, where
+    W_k is a class's probability mass and S_k its first moment, so the score is a
+    sum of per-class terms and splits into optimal sub-problems.
+
+    Returns the sorted cut points c_1 < ... < c_{classes-1}: a value v belongs to
+    class #{c_i <= v}, i.e. np.digitize(v, cuts)."""
+    L = len(hist)
+    p = hist.astype(np.float64)
+    p /= max(p.sum(), 1.0)
+    W = np.concatenate([[0.0], np.cumsum(p)])                 # W[j] = mass of bins [0, j)
+    S = np.concatenate([[0.0], np.cumsum(p * np.arange(L))])  # S[j] = moment of bins [0, j)
+
+    dW = W[None, :] - W[:, None]   # [a, b] -> class holding bins [a, b)
+    dS = S[None, :] - S[:, None]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        score = np.where(np.greater(dW, 1e-12), dS * dS / dW, 0.0)
+    score[np.tril_indices(L + 1)] = -np.inf    # a class must span at least one bin
+
+    best = score[0].copy()   # best[b]: best score for bins [0, b) using c classes
+    back = []
+    for _ in range(classes - 1):
+        cand = best[:, None] + score           # previous classes end at a, new one is [a, b)
+        arg = cand.argmax(0)
+        best = cand[arg, np.arange(L + 1)]
+        back.append(arg)
+
+    cuts, b = [], L
+    for arg in reversed(back):
+        b = int(arg[b])
+        cuts.append(b)
+    return np.array(sorted(cuts), np.float64)
+
+
+class MultiOtsuSegmenter:
+    debug_title = "Multi-Otsu: pixels painted with their class mean + histograms"
+
+    # name, channel draw colours (BGR)
+    SPACES = [
+        ("L", [(255, 255, 255)]),
+        ("BGR", [(255, 80, 80), (80, 255, 80), (80, 80, 255)]),
+        ("Lab", [(255, 255, 255), (200, 80, 255), (80, 220, 255)]),
+    ]
+    SMOOTH = 0.6   # weight of last frame's thresholds (steadier classes -> steadier tracking)
+
+    def __init__(self):
+        self.cuts = None
+        self.cfg = None
+
+    def __call__(self, bgr, lab, p):
+        h, w = lab.shape[:2]
+        n_cls = p.mo_classes
+        space = min(p.mo_space, len(self.SPACES) - 1)
+
+        if space == 0:
+            chans = [lab[:, :, 0]]                      # Lab L* = perceptual lightness
+        elif space == 1:
+            chans = cv2.split(cv2.GaussianBlur(bgr, (5, 5), 0))
+        else:
+            chans = cv2.split(lab)
+
+        hists = [np.bincount(c.ravel(), minlength=256).astype(np.float64) for c in chans]
+        cuts = [multi_otsu(hst, n_cls) for hst in hists]
+
+        # Thresholds jitter a little from frame to frame; smoothing them keeps the
+        # class boundaries (and so the segments) stable while tracking.
+        cfg = (space, n_cls)
+        if self.cfg == cfg and self.cuts is not None:
+            cuts = [self.SMOOTH * o + (1 - self.SMOOTH) * c for o, c in zip(self.cuts, cuts)]
+        self.cuts, self.cfg = cuts, cfg
+
+        # Classify each channel with a lookup table, then combine per-channel
+        # classes into one label: label = c0 + n*c1 + n^2*c2.
+        levels = np.arange(256)
+        labels = np.zeros((h, w), np.int32)
+        mul = 1
+        for c, ct in zip(chans, cuts):
+            lut = np.digitize(levels, ct).astype(np.int32)
+            labels += lut[c] * mul
+            mul *= n_cls
+        n_labels = mul                         # <= 5^3 = 125, fits in uint8
+        labels = cv2.medianBlur(labels.astype(np.uint8), 5)
+
+        regions = regions_from_labels(labels, n_labels, lab, p.min_area)
+        return regions, self._debug(bgr, labels, n_labels, hists, cuts, space)
+
+    def _debug(self, bgr, labels, n_labels, hists, cuts, space):
+        h, w = labels.shape
+        flat = labels.ravel()
+        cnt = np.maximum(np.bincount(flat, minlength=n_labels), 1)
+        px = bgr.reshape(-1, 3).astype(np.float64)
+        means = np.stack([np.bincount(flat, px[:, i], n_labels) / cnt for i in range(3)], 1)
+        debug = means.astype(np.uint8)[labels]
+
+        # Upscale so the histogram strip isn't drawn at 1 px per bin.
+        debug = cv2.resize(debug, (w * 2, h * 2), interpolation=cv2.INTER_NEAREST)
+        H, W = debug.shape[:2]
+        sh = max(40, H // 4)
+        y0 = H - sh
+        debug[y0:] = (debug[y0:] * 0.25).astype(np.uint8)
+        xs = np.linspace(0, W - 1, 256)
+        _, cols = self.SPACES[space]
+        for hst, ct, col in zip(hists, cuts, cols):
+            v = np.sqrt(hst)                   # sqrt so small peaks stay visible
+            v = v / max(v.max(), 1e-9)
+            pts = np.stack([xs, H - 2 - v * (sh - 6)], 1).astype(np.int32)
+            cv2.polylines(debug, [pts], False, col, 1, cv2.LINE_AA)
+            for t in ct:
+                x = int(round(t * (W - 1) / 255))
+                cv2.line(debug, (x, y0), (x, H - 1), col, 1)
+        return debug
 
 
 # --------------------------------------------------------------------------- #
@@ -408,6 +563,119 @@ class Tracker:
 
 
 # --------------------------------------------------------------------------- #
+# Gimbal: keeps the tracked target in the centre of the frame
+# --------------------------------------------------------------------------- #
+def load_pantilt_class():
+    """Import PanTilt from ../panTilt/panTilt.py (only when the gimbal is first used,
+    so the demo still runs on machines without the servo libraries)."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    folder = os.path.normpath(os.path.join(here, "..", "panTilt"))
+    if folder not in sys.path:
+        sys.path.insert(0, folder)
+    from panTilt import PanTilt
+    return PanTilt
+
+
+class Gimbal:
+    PAN_CENTER, TILT_CENTER = 135.0, 90.0   # match PanTilt's servo centres
+    PAN_MIN, PAN_MAX = 0.0, 270.0
+    TILT_MIN, TILT_MAX = 30.0, 140.0        # PanTilt's defaults (camera clearance)
+    DEADBAND = 0.03                          # ignore offsets under 3 % of the frame
+    MAX_SPEED = 120.0                        # deg/s cap, so the servos don't whip around
+
+    def __init__(self, hfov, gain, invert_pan, invert_tilt):
+        self.hfov = hfov
+        self.gain = gain                     # 1/s: deg/s commanded per deg of error
+        self.pan_sign = -1.0 if invert_pan else 1.0
+        self.tilt_sign = -1.0 if invert_tilt else 1.0
+        self.enabled = False
+        self.hw = None
+        self.sim = True
+        self.error = ""
+        self.pan, self.tilt = self.PAN_CENTER, self.TILT_CENTER
+        self.at_limit = False
+
+    def _ensure_hw(self):
+        if self.hw is not None or self.error:
+            return
+        try:
+            self.hw = load_pantilt_class()()
+            self.sim = bool(getattr(self.hw, "simulationMode", True))
+            if not self.sim:   # use the hardware's own tilt limits if it has them
+                self.TILT_MIN = float(getattr(self.hw, "minTiltAngle", self.TILT_MIN))
+                self.TILT_MAX = float(getattr(self.hw, "maxTiltAngle", self.TILT_MAX))
+        except Exception as e:     # missing file, import error, ...
+            print(f"Gimbal unavailable ({e}); simulating.")
+            self.error = str(e)
+            self.hw, self.sim = None, True
+
+    def toggle(self):
+        self.enabled = not self.enabled
+        if self.enabled:
+            self._ensure_hw()
+        return self.enabled
+
+    def _send(self):
+        # In simulation PanTilt prints every call, so skip it: the HUD shows the angles.
+        if self.hw is not None and not self.sim:
+            self.hw.panTiltAbsolute(self.pan, self.tilt)
+
+    def recenter(self):
+        self.pan, self.tilt = self.PAN_CENTER, self.TILT_CENTER
+        self.at_limit = False
+        if self.enabled:
+            self._send()
+
+    def update(self, tracker, frame_shape, mirrored, dt):
+        """Call once per new frame. Moves towards the target if it is currently seen."""
+        if not (self.enabled and tracker.active and tracker.region is not None):
+            return
+        h, w = frame_shape
+        # Offset of the target from the centre, as a fraction of the frame (-0.5..0.5).
+        ex = tracker.pos[0] / w - 0.5
+        ey = tracker.pos[1] / h - 0.5
+        if mirrored:          # the displayed image is flipped; the camera isn't
+            ex = -ex
+        if abs(ex) < self.DEADBAND:
+            ex = 0.0
+        if abs(ey) < self.DEADBAND:
+            ey = 0.0
+        if ex == 0.0 and ey == 0.0:
+            return
+
+        # Pixel offset -> angle offset, using the field of view (small-angle approx).
+        vfov = self.hfov * h / w
+        err_pan, err_tilt = ex * self.hfov, ey * vfov
+
+        # Proportional control on angular speed: move a fraction of the error each
+        # frame. Scaling by dt keeps the response the same at any frame rate.
+        dt = min(max(dt, 1e-3), 0.1)
+        step_cap = self.MAX_SPEED * dt
+        d_pan = float(np.clip(self.gain * err_pan * dt, -step_cap, step_cap))
+        d_tilt = float(np.clip(self.gain * err_tilt * dt, -step_cap, step_cap))
+
+        # Target right of centre -> pan right; target below centre -> tilt down.
+        # Which way that is in servo degrees depends on how they're mounted.
+        new_pan = self.pan - self.pan_sign * d_pan
+        new_tilt = self.tilt + self.tilt_sign * d_tilt
+        self.pan = float(np.clip(new_pan, self.PAN_MIN, self.PAN_MAX))
+        self.tilt = float(np.clip(new_tilt, self.TILT_MIN, self.TILT_MAX))
+        self.at_limit = self.pan != new_pan or self.tilt != new_tilt
+        self._send()
+
+    @property
+    def status(self):
+        if not self.enabled:
+            return "gimbal off (g)"
+        s = f"GIMBAL pan {self.pan:5.1f}  tilt {self.tilt:5.1f}"
+        if self.sim:
+            s += "  [SIM]"
+        if self.at_limit:
+            s += "  LIMIT"
+        return s
+
+
+# --------------------------------------------------------------------------- #
 # Drawing
 # --------------------------------------------------------------------------- #
 def put_label(img, text, org, scale=0.5, color=(255, 255, 255), bg=(0, 0, 0), thick=1):
@@ -461,7 +729,7 @@ def render(disp, regions, tracker, sxy, fill):
     return out
 
 
-def draw_hud(img, mode, fps, n_regions, tracker, proc_size, show_help, flash, paused):
+def draw_hud(img, mode, fps, n_regions, tracker, gimbal, proc_size, show_help, flash, paused):
     H, W = img.shape[:2]
     bar = img[0:52].copy()
     cv2.rectangle(bar, (0, 0), (W, 52), (0, 0, 0), -1)
@@ -479,8 +747,13 @@ def draw_hud(img, mode, fps, n_regions, tracker, proc_size, show_help, flash, pa
     (tw, _), _ = cv2.getTextSize(tracker.status, FONT, 0.55, 1)
     cv2.putText(img, tracker.status, (W - tw - 10, 22), FONT, 0.55, col, 1, cv2.LINE_AA)
 
+    gcol = (120, 255, 120) if gimbal.enabled else (200, 200, 200)
+    (tw, _), _ = cv2.getTextSize(gimbal.status, FONT, 0.45, 1)
+    cv2.putText(img, gimbal.status, (W - tw - 10, 44), FONT, 0.45, gcol, 1, cv2.LINE_AA)
+
     if show_help:
-        lines = ["1/2/3 method   m/TAB cycle   click: track   right-click/c: stop",
+        lines = ["1-4 method   m/TAB cycle   click: track   right-click/c: stop",
+                 "g gimbal on/off   r re-centre gimbal",
                  "d debug   o fill   f mirror   space pause   s save   h help   q quit"]
         for i, line in enumerate(lines):
             put_label(img, line, (10, H - 12 - 20 * (len(lines) - 1 - i)), 0.45,
@@ -554,6 +827,14 @@ def parse_args():
                     choices=["auto", "dshow", "msmf", "v4l2", "avfoundation"])
     ap.add_argument("--mjpg", action="store_true", help="ask the camera for MJPG frames")
     ap.add_argument("--no-mirror", action="store_true", help="start un-mirrored")
+    ap.add_argument("--gimbal", action="store_true", help="start with the pan/tilt gimbal on")
+    ap.add_argument("--hfov", type=float, default=60.0,
+                    help="camera horizontal field of view in degrees (used to aim the gimbal)")
+    ap.add_argument("--gimbal-gain", type=float, default=3.0,
+                    help="gimbal speed per degree of error, 1/s (higher = snappier, "
+                         "too high = oscillation)")
+    ap.add_argument("--invert-pan", action="store_true", help="reverse the pan direction")
+    ap.add_argument("--invert-tilt", action="store_true", help="reverse the tilt direction")
     return ap.parse_args()
 
 
@@ -562,10 +843,14 @@ def main():
     cap, is_cam = open_capture(args)
 
     params = Params()
-    segmenters = [ContourSegmenter(), KMeansSegmenter(), WatershedSegmenter()]
+    segmenters = [ContourSegmenter(), KMeansSegmenter(), WatershedSegmenter(),
+                  MultiOtsuSegmenter()]
     tracker = Tracker()
     state = UIState()
     state.mirror = is_cam and not args.no_mirror
+    gimbal = Gimbal(args.hfov, args.gimbal_gain, args.invert_pan, args.invert_tilt)
+    if args.gimbal:
+        gimbal.toggle()
 
     cv2.namedWindow(WIN_MAIN, cv2.WINDOW_AUTOSIZE)
     cv2.setMouseCallback(WIN_MAIN, on_mouse, state)
@@ -573,6 +858,7 @@ def main():
 
     disp = proc = None
     fps, t_prev, fails = 0.0, time.time(), 0
+    t_frame = time.time()
 
     while True:
         new_frame = False
@@ -611,6 +897,11 @@ def main():
 
         if new_frame:
             tracker.update(regions, (ph, pw))
+            t_now = time.time()
+            # Only steer from live camera frames (moving the gimbal can't re-aim a video file).
+            if is_cam:
+                gimbal.update(tracker, (ph, pw), state.mirror, t_now - t_frame)
+            t_frame = t_now
 
         # --- mouse ---
         if state.clear:
@@ -639,7 +930,7 @@ def main():
         if dt > 0:
             fps = 0.9 * fps + 0.1 * (1.0 / dt) if fps else 1.0 / dt
         flash = state.flash_text if now < state.flash_until else ""
-        draw_hud(view, state.mode, fps, len(regions), tracker, (pw, ph),
+        draw_hud(view, state.mode, fps, len(regions), tracker, gimbal, (pw, ph),
                  state.help, flash, state.paused)
 
         if state.debug:
@@ -653,14 +944,24 @@ def main():
         key = cv2.waitKey(1) & 0xFF
         if key in (ord("q"), 27):
             break
-        elif key in (ord("1"), ord("2"), ord("3")) or key in (ord("m"), 9):
-            new_mode = (state.mode + 1) % 3 if key in (ord("m"), 9) else key - ord("1")
+        elif ord("1") <= key < ord("1") + len(segmenters) or key in (ord("m"), 9):
+            new_mode = ((state.mode + 1) % len(segmenters) if key in (ord("m"), 9)
+                        else key - ord("1"))
             if new_mode != state.mode:
                 state.mode = new_mode
                 tracker.method_changed()
                 state.flash(METHOD_NAMES[new_mode])
         elif key == ord("c"):
             tracker.stop()
+        elif key == ord("g"):
+            on = gimbal.toggle()
+            msg = "Gimbal ON" if on else "Gimbal OFF"
+            if on and gimbal.sim:
+                msg += " (simulated: no servo hardware found)"
+            state.flash(msg)
+        elif key == ord("r"):
+            gimbal.recenter()
+            state.flash("Gimbal re-centred")
         elif key == ord("d"):
             state.debug = not state.debug
         elif key == ord("o"):
